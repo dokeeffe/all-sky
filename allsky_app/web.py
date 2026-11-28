@@ -225,11 +225,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _render_page(self, error: str | None = None) -> str:
         settings = self.dashboard.settings.load()
         status = self.dashboard.worker.status()
-        uploader_status = (
-            self.dashboard.uploader.status()
-            if self.dashboard.uploader is not None
-            else {"phase": "disabled", "last_uploaded_at": None, "last_error": None}
-        )
         latest = self.dashboard.latest_image()
         checked = "checked" if settings.auto_gain else ""
         latest_star = self.dashboard.stars.latest()
@@ -259,13 +254,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         safety_text = "not configured" if status["safety_open"] is None else (
             "open" if status["safety_open"] else "closed / blocked"
         )
-        upload_text = html.escape(str(uploader_status["phase"]))
-        upload_time = uploader_status["last_uploaded_at"] or "not uploaded yet"
-        upload_error = uploader_status["last_error"]
-        upload_error_html = (
-            f'<span class="error">{html.escape(str(upload_error))}</span>'
-            if upload_error else ""
-        )
         return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -289,22 +277,19 @@ summary{{cursor:pointer;font-size:1.2rem;font-weight:600}}details form{{padding-
 </style></head><body>
 <h1>All-sky camera</h1>
 <p class="muted">Capture service: <strong>{status_text}</strong> · Roof safety: <strong>{html.escape(safety_text)}</strong></p>
-<p class="muted">S3 upload: <strong id="s3-upload-status">{upload_text}</strong> · Last upload: <span id="s3-upload-time">{html.escape(str(upload_time))}</span> <span id="s3-upload-error" class="error">{html.escape(str(upload_error or ""))}</span></p>
 {error_html}
 <section><div class="section-heading"><h2>Live sky</h2>
 <button id="annotated-toggle" type="button" aria-pressed="false">Show detected sources</button></div><div class="live-grid">
-<div><div id="image-container">{image_html}</div>
-<p id="latest-path" class="muted">{html.escape(str(latest) if latest else '')}</p></div>
+<div><div id="image-container">{image_html}</div></div>
 <div class="star-card"><h3>Latest star count</h3>
 <div id="latest-star-count" class="star-count">{html.escape(star_count)}</div>
 <p class="muted">Updated <time id="latest-star-time">{star_time}</time></p>
 <p class="muted">Approximate detections</p></div></div>
-<p class="muted">Image and star count update automatically when captures are saved.</p></section>
+ </section>
 <section><h2>Star counts · last 6 hours</h2>
 <svg id="star-chart" class="chart" viewBox="0 0 800 280" role="img"
 aria-label="Star count time series for the last six hours"></svg>
-<p id="chart-empty" class="muted">Waiting for star-count measurements.</p>
-<p class="muted">Approximate point-source detections; useful for following sky conditions.</p></section>
+<p id="chart-empty" class="muted">Waiting for star-count measurements.</p></section>
 <details><summary>Camera settings</summary>
 <form method="post" action="/settings">
 <label for="image_dir">Image directory</label><input id="image_dir" name="image_dir" required value="{html.escape(settings.image_dir, quote=True)}">
@@ -353,7 +338,6 @@ aria-label="Star count time series for the last six hours"></svg>
   updateS3Requirements();
 
   const container = document.getElementById("image-container");
-  const pathLabel = document.getElementById("latest-path");
   const annotatedToggle = document.getElementById("annotated-toggle");
   const countLabel = document.getElementById("latest-star-count");
   const timeLabel = document.getElementById("latest-star-time");
@@ -444,13 +428,6 @@ aria-label="Star count time series for the last six hours"></svg>
       const status = await response.json();
       latestImageVersion = status.latest_version;
       latestAnnotatedVersion = status.latest_annotated_version;
-      const uploadStatus = status.s3_upload;
-      document.getElementById("s3-upload-status").textContent = uploadStatus.phase;
-      document.getElementById("s3-upload-time").textContent =
-        uploadStatus.last_uploaded_at || "not uploaded yet";
-      const uploadError = document.getElementById("s3-upload-error");
-      uploadError.textContent = uploadStatus.last_error || "";
-      uploadError.hidden = !uploadStatus.last_error;
       if (status.latest_image && status.latest_version !== null) {{
         let image = container.querySelector("img");
         if (!image) {{
@@ -460,7 +437,6 @@ aria-label="Star count time series for the last six hours"></svg>
           image.alt = "Latest all-sky image";
           container.append(image);
         }}
-        pathLabel.textContent = status.latest_image_path;
         updateImage();
       }}
       if (status.latest_star) {{

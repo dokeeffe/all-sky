@@ -20,7 +20,7 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 from astropy.io import fits as astropy_fits
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from .settings import Settings
 from .stars import find_sources
@@ -29,14 +29,23 @@ logger = logging.getLogger(__name__)
 _server_process: Popen[bytes] | None = None
 _server_log: BinaryIO | None = None
 _server_port: int | None = None
+OBSERVATORY_INDI_PORT = 7624
 
 
 class IndiClient:
     """Minimal INDI XML client for downloading images from a single camera."""
 
-    def __init__(self, device: str, port: int) -> None:
+    def __init__(
+        self,
+        device: str,
+        port: int,
+        connection_timeout: float = 5.0,
+    ) -> None:
         self.device = device
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.sock = socket.create_connection(
+            ("127.0.0.1", port),
+            timeout=connection_timeout,
+        )
         self.sock.settimeout(0.5)
         self.parser = ET.XMLPullParser(events=("start", "end"))
         self.parser.feed("<indi>")
@@ -308,6 +317,35 @@ def decode_blob(encoded_blob: str, blob_format: str) -> bytes:
     return data
 
 
+def read_sqm_brightness() -> float | None:
+    """Read the observatory SQM value without depending on its server being up."""
+    client: IndiClient | None = None
+    try:
+        client = IndiClient(
+            "SQM",
+            OBSERVATORY_INDI_PORT,
+            connection_timeout=1.0,
+        )
+        client.wait(
+            lambda: (
+                client.props.get("CONNECTION", {}).get("CONNECT") == "On"
+                and "SKY_BRIGHTNESS" in client.props.get("SKY_QUALITY", {})
+            ),
+            timeout=1.0,
+            description="connected SQM sky brightness",
+        )
+        brightness = float(client.props["SKY_QUALITY"]["SKY_BRIGHTNESS"])
+        if not np.isfinite(brightness):
+            raise ValueError("SQM sky brightness is not finite")
+        return brightness
+    except (OSError, TimeoutError, ValueError, ET.ParseError) as exc:
+        logger.debug("Could not read observatory SQM value; skipping annotation: %s", exc)
+        return None
+    finally:
+        if client is not None:
+            client.close()
+
+
 def capture_frame(
     settings: Settings,
     upload_preview_path: Path | None = None,
@@ -361,6 +399,7 @@ def capture_frame(
         client.wait(exposure_complete, settings.exposure_seconds + 30, "camera image")
         blob_format, encoded_blob = client.blobs[0]
         fits_data = decode_blob(encoded_blob, blob_format)
+        sqm_brightness = read_sqm_brightness()
 
         filename_stamp = captured_at.strftime("%Y-%m-%d-%H-%M-%S")
         base_path = Path(settings.image_dir).expanduser() / f"allsky-{filename_stamp}"
@@ -375,6 +414,7 @@ def capture_frame(
             stamp_image(
                 base_path.with_suffix(".jpg"),
                 captured_at.strftime("%Y-%m-%d %H-%M-%S"),
+                sqm_brightness,
             )
         elif settings.s3_upload:
             if upload_preview_path is None:
@@ -391,7 +431,11 @@ def capture_frame(
                 ) as temp_file:
                     temp_name = temp_file.name
                 preview.save(temp_name, format="JPEG", quality=92)
-                stamp_image(Path(temp_name), captured_at.strftime("%Y-%m-%d %H-%M-%S"))
+                stamp_image(
+                    Path(temp_name),
+                    captured_at.strftime("%Y-%m-%d %H-%M-%S"),
+                    sqm_brightness,
+                )
                 os.replace(temp_name, upload_preview_path)
             finally:
                 if temp_name is not None and os.path.exists(temp_name):
@@ -405,12 +449,20 @@ def capture_frame(
         client.close()
 
 
-def stamp_image(image_path: Path, stamp: str) -> None:
+def stamp_image(
+    image_path: Path,
+    stamp: str,
+    sqm_brightness: float | None = None,
+) -> None:
     with Image.open(image_path) as source:
         image = source.convert("RGB")
     draw = ImageDraw.Draw(image)
-    bounds = draw.textbbox((8, 6), stamp)
-    padding = 4
+    font = ImageFont.load_default(size=30)
+    label = stamp
+    if sqm_brightness is not None:
+        label += f"  SQM: {sqm_brightness:.2f}mpsas"
+    bounds = draw.textbbox((8, 6), label, font=font)
+    padding = 12
     draw.rectangle(
         (
             bounds[0] - padding,
@@ -420,7 +472,7 @@ def stamp_image(image_path: Path, stamp: str) -> None:
         ),
         fill=(0, 0, 0),
     )
-    draw.text((8, 6), stamp, fill=(255, 255, 255))
+    draw.text((8, 6), label, fill=(255, 255, 255), font=font)
     image.save(image_path, format="JPEG", quality=92)
 
 

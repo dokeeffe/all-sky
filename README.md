@@ -136,6 +136,12 @@ following sky conditions, not scientific measurement. A compressed FITS sample
 containing stars and foreground obstructions is included in the tests. Tests do
 not require a connected camera:
 
+If the observatory INDI server is available on port 7624 and exposes an `SQM`
+device, the timestamp annotation includes its current sky brightness in
+`mpsas`. The capture service reads this value over a separate, short-lived INDI
+connection; missing, disconnected devices or an unavailable observatory server
+are ignored.
+
 ```sh
 uv run python -m unittest discover -s tests -v
 ```

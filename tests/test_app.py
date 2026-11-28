@@ -122,10 +122,25 @@ class StarCountTests(unittest.TestCase):
     def test_image_timestamp_is_drawn(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "frame.jpg"
-            Image.new("RGB", (200, 80), "black").save(path)
+            Image.new("RGB", (800, 80), "black").save(path)
             stamp_image(path, "2026-11-26 21-39-02")
             with Image.open(path) as stamped:
-                self.assertGreater(np.asarray(stamped).max(), 0)
+                pixels = np.asarray(stamped)
+            bright = np.all(pixels > 180, axis=2)
+            rows, columns = np.where(bright)
+            self.assertGreater(columns.max() - columns.min(), 200)
+            self.assertGreater(rows.max() - rows.min(), 15)
+
+    def test_image_timestamp_includes_rounded_sqm_value(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame.jpg"
+            Image.new("RGB", (800, 80), "black").save(path)
+            with patch.object(camera.ImageDraw, "Draw") as draw_factory:
+                camera.stamp_image(path, "2026-11-28 19-30-31", 20.516)
+
+            draw_factory.return_value.text.assert_called_once()
+            label = draw_factory.return_value.text.call_args.args[1]
+            self.assertEqual(label, "2026-11-28 19-30-31  SQM: 20.52mpsas")
 
     def test_decodes_fits_image(self) -> None:
         image = camera.fits_to_uint8(make_fits_image(), stretch=False)
@@ -174,6 +189,80 @@ class CameraCaptureTests(unittest.TestCase):
         encoded = base64.b64encode(fits_data).decode("ascii")
         wrapped = f"\n  {encoded[:40]}\r\n{encoded[40:]} \t"
         self.assertEqual(camera.decode_blob(wrapped, ".fits"), fits_data)
+
+    def test_reads_sqm_brightness_from_observatory_server(self) -> None:
+        class FakeIndiClient:
+            def __init__(
+                self,
+                device: str,
+                port: int,
+                connection_timeout: float,
+            ) -> None:
+                self.device = device
+                self.port = port
+                self.connection_timeout = connection_timeout
+                self.props = {
+                    "CONNECTION": {"CONNECT": "On"},
+                    "SKY_QUALITY": {"SKY_BRIGHTNESS": "20.5200004"},
+                }
+                self.closed = False
+
+            def wait(self, condition, timeout: float, description: str) -> None:
+                self.assertion = (condition(), timeout, description)
+                if not self.assertion[0]:
+                    raise TimeoutError(description)
+
+            def close(self) -> None:
+                self.closed = True
+
+        client = FakeIndiClient("SQM", 7624, 1.0)
+        with patch.object(camera, "IndiClient", return_value=client) as create_client:
+            self.assertEqual(camera.read_sqm_brightness(), 20.5200004)
+
+        create_client.assert_called_once_with(
+            "SQM",
+            7624,
+            connection_timeout=1.0,
+        )
+        self.assertEqual(client.device, "SQM")
+        self.assertEqual(client.port, 7624)
+        self.assertEqual(client.connection_timeout, 1.0)
+        self.assertTrue(client.assertion[0])
+        self.assertTrue(client.closed)
+
+    def test_skips_sqm_when_sensor_is_disconnected(self) -> None:
+        class FakeIndiClient:
+            def __init__(
+                self,
+                device: str,
+                port: int,
+                connection_timeout: float,
+            ) -> None:
+                self.props = {
+                    "CONNECTION": {"CONNECT": "Off"},
+                    "SKY_QUALITY": {"SKY_BRIGHTNESS": "0"},
+                }
+                self.closed = False
+
+            def wait(self, condition, timeout: float, description: str) -> None:
+                if not condition():
+                    raise TimeoutError(description)
+
+            def close(self) -> None:
+                self.closed = True
+
+        client = FakeIndiClient("SQM", 7624, 1.0)
+        with patch.object(camera, "IndiClient", return_value=client):
+            self.assertIsNone(camera.read_sqm_brightness())
+        self.assertTrue(client.closed)
+
+    def test_skips_sqm_when_observatory_server_is_unavailable(self) -> None:
+        with patch.object(
+            camera,
+            "IndiClient",
+            side_effect=ConnectionRefusedError("server unavailable"),
+        ):
+            self.assertIsNone(camera.read_sqm_brightness())
 
     def test_rejects_non_base64_blob_data(self) -> None:
         with self.assertRaisesRegex(ValueError, "invalid base64"):
@@ -236,6 +325,7 @@ class CameraCaptureTests(unittest.TestCase):
                 patch.object(camera, "start_indi_server") as start_server,
                 patch.object(camera, "IndiClient", FakeIndiClient),
                 patch.object(camera, "stamp_image") as stamp,
+                patch.object(camera, "read_sqm_brightness", return_value=None),
             ):
                 settings = Settings(
                     image_dir=directory,
@@ -310,6 +400,7 @@ class CameraCaptureTests(unittest.TestCase):
             with (
                 patch.object(camera, "start_indi_server"),
                 patch.object(camera, "IndiClient", FakeIndiClient),
+                patch.object(camera, "read_sqm_brightness", return_value=20.52),
             ):
                 camera.capture_frame(settings, upload_preview_path=preview_path)
 
@@ -632,6 +723,11 @@ class WebTests(unittest.TestCase):
         self.assertIn("Latest star count", page)
         self.assertIn('id="annotated-toggle"', page)
         self.assertIn("Show detected sources", page)
+        self.assertNotIn("S3 upload:", page)
+        self.assertNotIn("Last upload:", page)
+        self.assertNotIn('id="latest-path"', page)
+        self.assertNotIn("Image and star count update automatically", page)
+        self.assertNotIn("Approximate point-source detections", page)
         self.assertIn("Camera settings", page)
         self.assertIn("<details>", page)
         self.assertIn('id="star-chart"', page)
