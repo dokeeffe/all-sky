@@ -72,6 +72,17 @@ defaults to 5 GB. Every five minutes, the service checks its managed
 limit, removes oldest image sets in batches of approximately 200 MiB. Other
 files in the image directory are not included in the limit or deleted.
 
+## Manual timelapses
+
+Use the dashboard's **Timelapse** section to select a night and generate an MP4
+on demand with FFmpeg. The selected date means the night starting on that date:
+saved JPEGs from noon that day up to (but not including) noon the following day
+are used, so captures after midnight remain part of the same timelapse. Videos
+are saved as `~/Pictures/allsky/timelapses/YYYY-MM-DD.mp4` (under the configured
+image directory). Generation runs in a background thread and only one video is
+generated at a time. The existing camera-image storage cleanup does not delete
+timelapse videos.
+
 ## S3-compatible uploads
 
 Enable periodic JPEG uploads in Camera settings and provide an upload interval

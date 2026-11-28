@@ -4,6 +4,8 @@ import html
 import io
 import json
 import logging
+import re
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -14,6 +16,7 @@ from .camera import fits_to_uint8
 from .s3_upload import S3UploadWorker
 from .settings import Settings, SettingsStore
 from .star_store import StarStore, filter_star_count_outliers
+from .timelapse import TimelapseGenerator, timelapse_versions
 from .worker import CaptureWorker
 
 logger = logging.getLogger(__name__)
@@ -31,6 +34,7 @@ class Dashboard:
         self.stars = stars
         self.worker = worker
         self.uploader = uploader
+        self.timelapse = TimelapseGenerator()
 
     def latest_image(self) -> Path | None:
         settings = self.settings.load()
@@ -64,6 +68,10 @@ class Dashboard:
     @property
     def latest_annotated_image(self) -> Path:
         return self.stars.path.parent / "latest-annotated.jpg"
+
+    @property
+    def timelapse_dir(self) -> Path:
+        return Path(self.settings.load().image_dir).expanduser() / "timelapses"
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -119,6 +127,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(content)
+        elif path.startswith("/timelapses/"):
+            video_name = path.removeprefix("/timelapses/")
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.mp4", video_name) is None:
+                self.send_error(404)
+                return
+            video = self.dashboard.timelapse_dir / video_name
+            if not video.is_file():
+                self.send_error(404, "Timelapse not found")
+                return
+            self._send_video(video)
         elif path == "/api/status":
             latest = self.dashboard.latest_image()
             try:
@@ -138,6 +156,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self.dashboard.latest_annotated_image,
                 )
                 annotated_version = None
+            versions = timelapse_versions(self.dashboard.timelapse_dir)
             self._send_json({
                 "worker": self.dashboard.worker.status(),
                 "s3_upload": (
@@ -153,11 +172,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "latest_image_path": str(latest) if latest else None,
                 "latest_version": latest_version,
                 "latest_annotated_version": annotated_version,
+                "timelapse": self.dashboard.timelapse.status(),
+                "timelapse_dates": sorted(versions),
+                "timelapse_versions": versions,
             })
         else:
             self.send_error(404)
 
     def do_POST(self) -> None:
+        if self.path == "/timelapse":
+            self._start_timelapse()
+            return
         if self.path != "/settings":
             self.send_error(404)
             return
@@ -212,6 +237,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Location", "/")
         self.end_headers()
 
+    def _start_timelapse(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 128:
+                raise ValueError("Invalid timelapse form")
+            form = parse_qs(
+                self.rfile.read(length).decode("utf-8"),
+                keep_blank_values=True,
+                strict_parsing=True,
+            )
+            date_value = self._form_value(form, "date")
+            night = date.fromisoformat(date_value)
+            if night.isoformat() != date_value:
+                raise ValueError("Choose a valid night date")
+            settings = self.dashboard.settings.load()
+            self.dashboard.timelapse.start(
+                night,
+                Path(settings.image_dir).expanduser(),
+            )
+        except (UnicodeDecodeError, ValueError, OSError, RuntimeError) as exc:
+            self._send_json({"error": str(exc)}, status=409)
+            return
+        self._send_json(
+            {"phase": "generating", "date": night.isoformat()},
+            status=202,
+        )
+
     def log_message(self, format: str, *args: object) -> None:
         logger.info("%s - %s", self.address_string(), format % args)
 
@@ -254,6 +306,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         safety_text = "not configured" if status["safety_open"] is None else (
             "open" if status["safety_open"] else "closed / blocked"
         )
+        today = date.today().isoformat()
         return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -270,6 +323,7 @@ input[type=checkbox]{{width:auto}}button{{margin-top:1rem;padding:.65rem 1rem;ba
 .live-grid{{display:grid;grid-template-columns:minmax(0,3fr) minmax(190px,1fr);gap:1rem;align-items:start}}
 .star-card{{background:#f4f7fa;padding:1rem;border-radius:8px;text-align:center}}
 .star-count{{font-size:clamp(2.5rem,7vw,5rem);font-weight:700;line-height:1.1;color:#174f78}}
+video{{width:100%;margin-top:1rem}}#timelapse-message.error{{color:#a00}}
 .chart{{width:100%;height:auto;min-height:180px}}.chart text{{font:12px system-ui,sans-serif;fill:#52616d}}
 details{{background:white;padding:1rem 1.2rem;margin:1rem 0;border-radius:8px;box-shadow:0 1px 5px #ccd3da}}
 summary{{cursor:pointer;font-size:1.2rem;font-weight:600}}details form{{padding-top:.75rem}}
@@ -290,6 +344,19 @@ summary{{cursor:pointer;font-size:1.2rem;font-weight:600}}details form{{padding-
 <svg id="star-chart" class="chart" viewBox="0 0 800 280" role="img"
 aria-label="Star count time series for the last six hours"></svg>
 <p id="chart-empty" class="muted">Waiting for star-count measurements.</p></section>
+<section><h2>Timelapse</h2>
+<form id="timelapse-form">
+<label for="timelapse-date">Night of</label>
+<input id="timelapse-date" name="date" type="date" required value="{today}">
+<button id="timelapse-generate" type="submit">Generate timelapse</button>
+</form>
+<p id="timelapse-message" class="muted" role="status">Choose a night to view or generate its timelapse.</p>
+<video id="timelapse-video" controls preload="metadata" hidden>
+<source id="timelapse-source" type="video/mp4">
+</video>
+<p><a id="timelapse-download" hidden>Download MP4</a></p>
+<p class="muted">Uses saved JPEGs from noon on the selected date until noon the next day.</p>
+</section>
 <details><summary>Camera settings</summary>
 <form method="post" action="/settings">
 <label for="image_dir">Image directory</label><input id="image_dir" name="image_dir" required value="{html.escape(settings.image_dir, quote=True)}">
@@ -343,6 +410,13 @@ aria-label="Star count time series for the last six hours"></svg>
   const timeLabel = document.getElementById("latest-star-time");
   const chart = document.getElementById("star-chart");
   const chartEmpty = document.getElementById("chart-empty");
+  const timelapseForm = document.getElementById("timelapse-form");
+  const timelapseDate = document.getElementById("timelapse-date");
+  const timelapseButton = document.getElementById("timelapse-generate");
+  const timelapseMessage = document.getElementById("timelapse-message");
+  const timelapseVideo = document.getElementById("timelapse-video");
+  const timelapseSource = document.getElementById("timelapse-source");
+  const timelapseDownload = document.getElementById("timelapse-download");
   const svgNamespace = "http://www.w3.org/2000/svg";
   let showAnnotated = false;
   let latestImageVersion = null;
@@ -372,6 +446,68 @@ aria-label="Star count time series for the last six hours"></svg>
       ? "Show live sky"
       : "Show detected sources";
     updateImage();
+  }});
+
+  function updateTimelapse(status) {{
+    const selectedDate = timelapseDate.value;
+    const job = status.timelapse;
+    const version = status.timelapse_versions[selectedDate];
+    const available = version !== undefined;
+    if (job.phase === "generating") {{
+      timelapseMessage.textContent = `Generating timelapse for the night of ${{job.date}}…`;
+    }} else if (job.phase === "error" && job.date === selectedDate) {{
+      timelapseMessage.textContent = job.error;
+    }} else if (available) {{
+      timelapseMessage.textContent =
+        job.phase === "complete" && job.date === selectedDate
+          ? `Generated from ${{job.frame_count}} JPEG frames.`
+          : `Timelapse for the night of ${{selectedDate}}.`;
+    }} else {{
+      timelapseMessage.textContent = "No timelapse generated for this night yet.";
+    }}
+    timelapseMessage.classList.toggle(
+      "error",
+      job.phase === "error" && job.date === selectedDate
+    );
+    timelapseVideo.hidden = !available;
+    timelapseDownload.hidden = !available;
+    if (available) {{
+      const videoUrl =
+        `/timelapses/${{encodeURIComponent(selectedDate)}}.mp4?v=${{version}}`;
+      if (timelapseSource.src !== new URL(videoUrl, window.location.href).href) {{
+        timelapseSource.src = videoUrl;
+        timelapseVideo.load();
+      }}
+      timelapseDownload.href = videoUrl;
+      timelapseDownload.download = `${{selectedDate}}.mp4`;
+    }}
+  }}
+
+  timelapseDate.addEventListener("change", () => {{
+    timelapseMessage.textContent = "Checking for a timelapse…";
+    checkForNewImage();
+  }});
+
+  timelapseForm.addEventListener("submit", async event => {{
+    event.preventDefault();
+    timelapseButton.disabled = true;
+    timelapseMessage.classList.remove("error");
+    timelapseMessage.textContent = "Starting timelapse generation…";
+    try {{
+      const response = await fetch("/timelapse", {{
+        method: "POST",
+        headers: {{"Content-Type": "application/x-www-form-urlencoded"}},
+        body: new URLSearchParams(new FormData(timelapseForm))
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not start timelapse generation");
+      await checkForNewImage();
+    }} catch (error) {{
+      timelapseMessage.textContent = error.message;
+      timelapseMessage.classList.add("error");
+    }} finally {{
+      timelapseButton.disabled = false;
+    }}
   }});
 
   function drawChart(points) {{
@@ -428,6 +564,7 @@ aria-label="Star count time series for the last six hours"></svg>
       const status = await response.json();
       latestImageVersion = status.latest_version;
       latestAnnotatedVersion = status.latest_annotated_version;
+      updateTimelapse(status);
       if (status.latest_image && status.latest_version !== null) {{
         let image = container.querySelector("img");
         if (!image) {{
@@ -467,14 +604,59 @@ aria-label="Star count time series for the last six hours"></svg>
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _send_json(self, value: object) -> None:
+    def _send_json(self, value: object, status: int = 200) -> None:
         encoded = json.dumps(value).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(encoded)
+
+    def _send_video(self, video: Path) -> None:
+        size = video.stat().st_size
+        start = 0
+        end = size - 1
+        status = 200
+        range_header = self.headers.get("Range")
+        if range_header:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+            if match is None or size == 0:
+                self.send_error(416, "Invalid byte range")
+                return
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                end = min(int(last), size - 1) if last else size - 1
+            elif last:
+                start = max(0, size - int(last))
+            if start >= size or end < start:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            status = 206
+        content_length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Length", str(content_length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with video.open("rb") as stream:
+                stream.seek(start)
+                remaining = content_length
+                while remaining:
+                    chunk = stream.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except OSError:
+            logger.exception("Could not stream timelapse %s", video)
 
 
 def serve(dashboard: Dashboard, host: str, port: int) -> None:

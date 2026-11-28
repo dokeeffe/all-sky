@@ -9,7 +9,7 @@ import struct
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +27,7 @@ from allsky_app.s3_upload import S3UploadWorker, latest_jpeg, upload_latest
 from allsky_app.settings import Settings, SettingsStore
 from allsky_app.star_store import StarStore, filter_star_count_outliers
 from allsky_app.stars import count_stars, find_sources
+from allsky_app.timelapse import generate_timelapse
 from allsky_app.web import Dashboard, DashboardHandler
 from allsky_app.worker import CaptureWorker
 
@@ -686,6 +687,78 @@ class StoreAndSafetyTests(unittest.TestCase):
             self.assertFalse(worker.status()["safety_open"])
 
 
+class TimelapseTests(unittest.TestCase):
+    def test_generates_from_jpegs_across_midnight_for_selected_night(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            image_dir = Path(directory)
+            filenames = [
+                "allsky-2026-11-27-11-59-59.jpg",
+                "allsky-2026-11-27-12-00-00.jpg",
+                "allsky-2026-11-28-00-01-00.jpg",
+                "allsky-2026-11-28-11-59-59.jpg",
+                "allsky-2026-11-28-12-00-00.jpg",
+                "not-an-allsky-image.jpg",
+            ]
+            for name in filenames:
+                (image_dir / name).write_bytes(b"frame")
+
+            def fake_ffmpeg(args: list[str], **_kwargs: object) -> SimpleNamespace:
+                Path(args[-1]).write_bytes(b"mp4")
+                manifest = Path(args[args.index("-i") + 1])
+                self.manifest = manifest.read_text()
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with (
+                patch("allsky_app.timelapse.shutil.which", return_value="/usr/bin/ffmpeg"),
+                patch("allsky_app.timelapse.subprocess.run", side_effect=fake_ffmpeg) as run,
+            ):
+                output, frame_count = generate_timelapse(
+                    image_dir,
+                    date(2026, 11, 27),
+                )
+
+            self.assertEqual(frame_count, 3)
+            self.assertEqual(output, image_dir / "timelapses" / "2026-11-27.mp4")
+            self.assertEqual(output.read_bytes(), b"mp4")
+            manifest_lines = self.manifest.splitlines()
+            self.assertEqual(len(manifest_lines), 3)
+            self.assertIn("allsky-2026-11-27-12-00-00.jpg", manifest_lines[0])
+            self.assertIn("allsky-2026-11-28-00-01-00.jpg", manifest_lines[1])
+            self.assertIn("allsky-2026-11-28-11-59-59.jpg", manifest_lines[2])
+            self.assertFalse(any((image_dir / "timelapses").glob(".frames-*.txt")))
+            self.assertEqual(run.call_args.args[0][0], "/usr/bin/ffmpeg")
+
+    def test_requires_saved_jpegs_and_ffmpeg(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("allsky_app.timelapse.shutil.which", return_value=None):
+                with self.assertRaisesRegex(FileNotFoundError, "ffmpeg is not installed"):
+                    generate_timelapse(Path(directory), date(2026, 11, 27))
+
+            with patch("allsky_app.timelapse.shutil.which", return_value="/usr/bin/ffmpeg"):
+                with self.assertRaisesRegex(ValueError, "No saved JPEG"):
+                    generate_timelapse(Path(directory), date(2026, 11, 27))
+
+    def test_ffmpeg_failure_preserves_existing_video_and_cleans_temps(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            image_dir = Path(directory)
+            (image_dir / "allsky-2026-11-27-20-00-00.jpg").write_bytes(b"frame")
+            output_dir = image_dir / "timelapses"
+            output_dir.mkdir()
+            output = output_dir / "2026-11-27.mp4"
+            output.write_bytes(b"previous")
+            failed = SimpleNamespace(returncode=1, stderr="encode failed")
+
+            with (
+                patch("allsky_app.timelapse.shutil.which", return_value="/usr/bin/ffmpeg"),
+                patch("allsky_app.timelapse.subprocess.run", return_value=failed),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "encode failed"):
+                    generate_timelapse(image_dir, date(2026, 11, 27))
+
+            self.assertEqual(output.read_bytes(), b"previous")
+            self.assertEqual(list(output_dir.iterdir()), [output])
+
+
 class WebTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -729,6 +802,9 @@ class WebTests(unittest.TestCase):
         self.assertNotIn("Image and star count update automatically", page)
         self.assertNotIn("Approximate point-source detections", page)
         self.assertIn("Camera settings", page)
+        self.assertIn('id="timelapse-form"', page)
+        self.assertIn('id="timelapse-date"', page)
+        self.assertIn("Uses saved JPEGs from noon", page)
         self.assertIn("<details>", page)
         self.assertIn('id="star-chart"', page)
         self.assertNotIn("<table>", page)
@@ -750,6 +826,43 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.headers["Content-Type"], "image/jpeg")
         with Image.open(io.BytesIO(response.read())) as preview:
             self.assertEqual(preview.size, (10, 10))
+
+    def test_timelapse_generation_endpoint_and_video_download(self) -> None:
+        request = Request(
+            f"{self.base_url}/timelapse",
+            data=b"date=2026-11-27",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with patch.object(self.dashboard.timelapse, "start") as start:
+            with urlopen(request) as response:
+                self.assertEqual(response.status, 202)
+                accepted = json.loads(response.read())
+                self.assertEqual(accepted["phase"], "generating")
+                self.assertEqual(accepted["date"], "2026-11-27")
+        start.assert_called_once_with(date(2026, 11, 27), self.image_dir)
+
+        video = self.dashboard.timelapse_dir / "2026-11-27.mp4"
+        video.parent.mkdir(parents=True)
+        video.write_bytes(b"0123456789")
+        with urlopen(f"{self.base_url}/api/status") as response:
+            status = json.loads(response.read())
+        self.assertEqual(status["timelapse_dates"], ["2026-11-27"])
+        self.assertEqual(
+            status["timelapse_versions"]["2026-11-27"],
+            video.stat().st_mtime_ns,
+        )
+        with urlopen(f"{self.base_url}/timelapses/2026-11-27.mp4") as response:
+            self.assertEqual(response.headers["Content-Type"], "video/mp4")
+            self.assertEqual(response.read(), b"0123456789")
+        range_request = Request(
+            f"{self.base_url}/timelapses/2026-11-27.mp4",
+            headers={"Range": "bytes=2-5"},
+        )
+        with urlopen(range_request) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers["Content-Range"], "bytes 2-5/10")
+            self.assertEqual(response.read(), b"2345")
 
     def test_status_api_reports_latest_image_version(self) -> None:
         image = self.image_dir / "allsky-2026-11-26-21-39-02.jpg"
