@@ -3,8 +3,10 @@ from __future__ import annotations
 import sqlite3
 import statistics
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterator
 
 
 def filter_star_count_outliers(
@@ -46,10 +48,15 @@ class StarStore:
                 "ON star_counts(captured_at)"
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
-        return connection
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def add(self, image_path: Path, star_count: int, captured_at: datetime) -> None:
         timestamp = captured_at.astimezone(timezone.utc).isoformat(timespec="seconds")

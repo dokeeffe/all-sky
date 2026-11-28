@@ -509,6 +509,40 @@ class StoreAndSafetyTests(unittest.TestCase):
             store.add(second, 9, datetime(2026, 1, 2, tzinfo=timezone.utc))
             self.assertEqual([row["star_count"] for row in store.recent(2)], [9, 4])
 
+    def test_star_store_closes_connections_after_queries(self) -> None:
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.closed = False
+                self.row_factory = None
+
+            def __enter__(self) -> FakeConnection:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def execute(self, query: str, parameters: tuple[object, ...] = ()):
+                return self
+
+            def fetchone(self) -> None:
+                return None
+
+            def fetchall(self) -> list[object]:
+                return []
+
+            def close(self) -> None:
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = StarStore(Path(directory) / "stars.sqlite3")
+            connection = FakeConnection()
+            with patch(
+                "allsky_app.star_store.sqlite3.connect",
+                return_value=connection,
+            ):
+                self.assertIsNone(store.latest())
+            self.assertTrue(connection.closed)
+
     def test_latest_value_and_six_hour_series(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = StarStore(Path(directory) / "stars.sqlite3")
