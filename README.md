@@ -1,36 +1,54 @@
 # All-sky camera
 
-A lightweight Python service that continuously captures FITS and JPEG images
-from an INDI camera. It keeps the existing `allsky-YYYY-MM-DD-HH-MM-SS`
-filename convention, adds a visible timestamp to each JPEG, and stores an
-approximate star count for every frame in SQLite.
+A Python service for repeatedly capturing images from an INDI-controlled
+all-sky camera. It saves timestamped FITS and JPEG files, detects approximate
+point sources, and provides a local web dashboard for the live image, source
+annotations, star-count history, and manually generated timelapses.
+
+![All-sky test image with detected sources marked](docs/images/allsky-test-sample.jpg)
+
+*The regression-test FITS image converted to JPEG and annotated by the
+application's source detector. It includes observatory structures as well as
+about 50 detected sources.*
+
+## Features
+
+- Captures from an INDI camera and saves FITS and JPEG formats independently.
+- Shows the latest image and an optional annotated preview in the dashboard.
+- Records source counts in SQLite and charts the last six hours.
+- Supports an optional roof-safety script and periodic S3-compatible uploads.
+- Generates an MP4 timelapse on demand from saved JPEGs.
+- Runs as a systemd user service or directly from the command line.
 
 ## Requirements
 
-- Ubuntu/Linux with `indiserver` and the selected INDI camera driver installed.
-- `uv` installed for the account that will run the service.
-- Camera permissions configured for that account.
+- Linux and Python 3.11 or newer.
+- [`uv`](https://docs.astral.sh/uv/) for installing and running the Python app.
+- `indiserver` and the INDI driver for your camera, installed by your system
+  package manager.
+- Camera device permissions for the account running the service.
+- `ffmpeg` on `PATH` only if you want to generate timelapses.
 
-The private camera INDI server defaults to port **7625**. Port **7624** is
-reserved by this application for the observatory's main INDI server and is
-rejected by settings validation. Keep the EKOS/observatory server and the
-all-sky camera server on different ports; for example, use 7624 for the
-observatory server and 7625 for all-sky. All-sky gives its INDI server a
-separate local connection socket so it can coexist with EKOS's local server.
-The same physical camera cannot be controlled concurrently by both servers.
+The service starts its own camera INDI server. Its default port is **7625**;
+port **7624** is reserved for the observatory INDI server and cannot be
+selected for the camera server. Keep the two servers separate. The same
+physical camera cannot be controlled concurrently by both servers.
 
 ## Install as a systemd user service
 
-Run from the project directory as the account that owns the camera:
+Run the installer from this repository as the Linux account that will access
+the camera:
 
 ```sh
 ./install.sh
 ```
 
-The installer creates/synchronizes `.venv`, creates default settings in
-`~/.config/allsky-camera/settings.json`, and enables the
-`allsky-camera.service` user unit. To start user services at boot without an
-interactive login, enable lingering for the account:
+The installer synchronizes the production Python dependencies, creates
+settings if they do not exist, and enables and starts
+`allsky-camera.service`. It requires `uv` and `indiserver` to already be
+installed. Install the camera's INDI driver separately.
+
+To start user services at boot even when the account is not logged in:
 
 ```sh
 sudo loginctl enable-linger "$USER"
@@ -44,114 +62,142 @@ systemctl --user restart allsky-camera
 journalctl --user -u allsky-camera -f
 ```
 
-The web interface listens only on `127.0.0.1:8080` by default. Open
-<http://127.0.0.1:8080> on the observatory PC. To use it remotely, expose it
-through a trusted authenticated reverse proxy rather than binding the
-unauthenticated settings interface directly to a public network.
+The dashboard listens on `127.0.0.1:8080` by default. Open
+<http://127.0.0.1:8080> on the observatory computer. The dashboard has no
+authentication and includes camera settings; do not expose it directly to an
+untrusted network. For remote access, use an authenticated, trusted reverse
+proxy.
 
 ## Run manually
+
+From the repository directory:
 
 ```sh
 uv sync
 uv run python -m allsky_app
 ```
 
-Settings are persisted in `~/.config/allsky-camera/settings.json`. The SQLite
-time series is stored in `~/.local/state/allsky-camera/stars.sqlite3`. Images
-default to `~/Pictures/allsky`; change this and camera settings in the web UI.
+The same options are available through the `allsky-camera` command:
 
-The default image capture uses a 15-second exposure and a 1-second delay.
-With automatic/default gain enabled, the application leaves the driver's gain
-setting alone. If automatic/default gain is disabled, supply a manual gain;
-that numeric value is sent using the INDI `CCD_CONTROLS` `Gain` property.
-FITS and JPEG saving can be enabled independently in Camera settings; star
-counts are still calculated from the downloaded FITS frame even when FITS is
-not saved. Both formats are enabled by default. The image-storage limit
-defaults to 5 GB. Every five minutes, the service checks its managed
-`allsky-*.fits` and `allsky-*.jpg` files and, if they exceed the configured
-limit, removes oldest image sets in batches of approximately 200 MiB. Other
-files in the image directory are not included in the limit or deleted.
+```sh
+uv run allsky-camera --help
+```
+
+By default, the application reads
+`~/.config/allsky-camera/settings.json`, stores its database and temporary
+files in `~/.local/state/allsky-camera/`, and saves camera images under
+`~/Pictures/allsky/`. These paths can be changed through command-line options
+or the dashboard's **Camera settings** panel:
+
+```sh
+uv run python -m allsky_app \
+  --config ~/.config/allsky-camera/settings.json \
+  --state-dir ~/.local/state/allsky-camera \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+`--host` and `--port` control the web dashboard only; `--config` selects the
+settings file and `--state-dir` selects the application data directory.
+
+### Default camera settings
+
+- INDI driver: `indi_asi_ccd`; device: `ZWO CCD ASI120MM`.
+- Camera INDI port: `7625`.
+- Exposure: 15 seconds; delay between captures: 1 second.
+- FITS and JPEG saving enabled; image-directory limit: 5 GB.
+- Automatic/default gain is left unchanged. If disabled, a manual gain value
+  is required.
+
+Settings are validated when saved. The settings file is written with
+owner-only permissions because it can contain S3 credentials.
+
+## Dashboard and source counts
+
+The **Live sky** panel displays the newest saved image. Use the toggle beside
+the heading to switch between the live image and the latest annotated image.
+Only the most recent annotated preview is kept in the application state
+directory; it does not change the timestamped camera images.
+
+Source detection runs on the downloaded FITS frame using Astropy and
+Photutils' `DAOStarFinder`. A locally estimated, sigma-clipped background is
+subtracted; detections are filtered for point-source sharpness and roundness.
+The red markers in the example above show the detections for the included test
+image.
+
+These are approximate point-source counts, not calibrated astronomical
+measurements. The dashboard displays the latest count and charts counts from
+the previous six hours. To keep exceptional frames (for example, a closed
+roof image) from distorting the chart, a count more than three standard
+deviations from the preceding up to ten accepted values is omitted from the
+chart after at least five history values are available. Raw counts remain
+stored, and the latest-count display is not filtered.
+
+When an `SQM` device is available on the observatory INDI server at port 7624,
+the image timestamp can include the sky-brightness value in `mpsas`, rounded
+to two decimal places. This connection is optional; if the server or device
+is unavailable, capture continues without the SQM annotation.
+
+## Image storage
+
+Captured files use the `allsky-YYYY-MM-DD-HH-MM-SS` filename format. FITS and
+JPEG saving can be enabled independently in Camera settings. Source counts
+are calculated from the downloaded FITS frame even when saving FITS is
+disabled.
+
+Every five minutes, the service checks managed `allsky-*.fits` and
+`allsky-*.jpg` files against the configured image-directory limit. If over
+the limit, it removes the oldest image sets in batches of approximately
+200 MB. Other files and subdirectories are not included in that cleanup, so
+timelapse videos are left alone.
 
 ## Manual timelapses
 
-Use the dashboard's **Timelapse** section to select a night and generate an MP4
-on demand with FFmpeg. The selected date means the night starting on that date:
-saved JPEGs from noon that day up to (but not including) noon the following day
-are used, so captures after midnight remain part of the same timelapse. Videos
-are saved as `~/Pictures/allsky/timelapses/YYYY-MM-DD.mp4` (under the configured
-image directory). Generation runs in a background thread and only one video is
-generated at a time. The existing camera-image storage cleanup does not delete
-timelapse videos.
+In the dashboard's **Timelapse** section, choose a date and select **Generate
+timelapse**. The chosen date identifies the beginning of the night: saved
+JPEGs from noon on that date up to, but not including, noon the next day are
+used. This includes captures after midnight without including the following
+afternoon.
 
-## S3-compatible uploads
+FFmpeg creates an H.264 MP4 in:
 
-Enable periodic JPEG uploads in Camera settings and provide an upload interval
-in minutes, bucket name, object key, access key ID, secret access key, and
-endpoint URL. The service uses the supplied credentials directly with boto3
-(it does not read AWS credentials from environment variables) and uploads to
-the same bucket/key each time, replacing that object with the latest JPEG.
-With JPEG saving disabled, a single temporary JPEG is kept in the application
-state directory for uploads instead of saving JPEGs alongside the captures.
-The settings JSON, including credentials, is written with owner-only
-permissions; keep it private and use a bucket key with only the required
-write permissions. When a roof safety script is configured, uploads are
-paused unless its most recently checked result confirms the roof is open.
-
-## Roof safety script
-
-Optionally set an executable script path in the web UI. The service runs it
-without a shell and interprets exit status `0` as roof open and safe to capture,
-`1` as roof closed, and any other exit status, timeout, or execution error as
-unsafe. It rechecks at the configured interval (five minutes by default) and
-caches that result in between checks. An unset safety script allows capture.
-
-For the observatory roof endpoint returning `{"state": "OPEN"}` or
-`{"state": "CLOSED"}`, save this as an executable script such as
-`~/bin/check-observatory-roof.sh`:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-response="$(curl --fail --silent --show-error --max-time 10 \
-  http://192.168.1.228:8080/roof)"
-state="$(jq -er '.state | select(. == "OPEN" or . == "CLOSED")' <<<"$response")"
-
-if [[ "$state" == "OPEN" ]]; then
-    exit 0
-fi
-
-exit 1
+```text
+<image directory>/timelapses/YYYY-MM-DD.mp4
 ```
 
-Make it executable with `chmod +x ~/bin/check-observatory-roof.sh` and enter
-that full path in the Safety script setting. This example requires `curl` and
-`jq` (`sudo apt install curl jq`). `OPEN` returns `0`, `CLOSED` returns `1`;
-curl failures, timeouts, invalid JSON, or unexpected state values return a
-different nonzero status, which the camera service treats as unsafe.
+The dashboard shows generation status and provides playback and download
+controls. Only one generation can run at a time. Generating again for a date
+replaces that date's video after successful completion; a failed generation
+does not replace an existing video. Generation is manual, not automatic.
+Install FFmpeg where the camera service can find it on `PATH`.
 
-## Star counts and tests
+## Optional roof-safety check
 
-The dashboard shows the latest recorded star count beside the live image and
-plots the count history for the most recent six hours. Both refresh with new
-captures; a toggle beside “Live sky” switches to the latest source-annotated
-preview. Only that latest annotation is kept in the application state directory;
-timestamped camera images are unchanged. Camera settings are tucked into a
-collapsed panel. For the chart, counts more than three standard deviations from
-the preceding up to ten accepted measurements are omitted; all raw counts
-remain stored and the latest count display is unchanged. Counts use
-Photutils' DAOStarFinder with a locally estimated, sigma-clipped background and
-filters for point-source sharpness and roundness. They remain approximate (the
-detector does not perform photometric calibration) and are intended for
-following sky conditions, not scientific measurement. A compressed FITS sample
-containing stars and foreground obstructions is included in the tests. Tests do
-not require a connected camera:
+Set **Safety script** in Camera settings to an executable script. The service
+runs it periodically (every five minutes by default): exit code `0` means the
+roof is open, exit code `1` means closed, and any other exit code, execution
+error, or timeout is treated as unsafe. Capture is skipped while unsafe. With
+no script configured, capture is allowed. When S3 uploads are enabled, uploads
+are also held until a configured safety check confirms the roof is open.
 
-If the observatory INDI server is available on port 7624 and exposes an `SQM`
-device, the timestamp annotation includes its current sky brightness in
-`mpsas`. The capture service reads this value over a separate, short-lived INDI
-connection; missing, disconnected devices or an unavailable observatory server
-are ignored.
+## Optional S3-compatible uploads
+
+Enable uploads in Camera settings and provide an interval, bucket, object key,
+access key ID, secret, and HTTP(S) endpoint. The service uses these configured
+credentials and uploads the latest JPEG to the same bucket and key each time,
+replacing the previous object. When JPEG saving is disabled, it keeps a
+temporary JPEG in the application state directory for upload.
+
+Keep the settings file private. Use credentials with only the permissions
+needed to write to the configured object.
+
+## Tests
+
+The tests do not require a connected camera. They include a compressed FITS
+regression image at `tests/data/allsky-sample.fits.gz`; the README image is
+rendered from this fixture.
+
+Run the suite with:
 
 ```sh
 uv run python -m unittest discover -s tests -v
