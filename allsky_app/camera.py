@@ -20,7 +20,7 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 from astropy.io import fits as astropy_fits
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .settings import Settings
 from .stars import find_sources
@@ -288,6 +288,7 @@ def save_outputs(
     *,
     save_fits: bool = True,
     save_jpg: bool = True,
+    jpeg_noise_reduction: str = "none",
 ) -> None:
     if not save_fits and not save_jpg:
         return
@@ -296,7 +297,18 @@ def save_outputs(
         base_path.with_suffix(".fits").write_bytes(fits_data)
     if save_jpg:
         image = Image.fromarray(fits_to_uint8(fits_data, stretch))
+        image = _reduce_jpeg_noise(image, jpeg_noise_reduction)
         image.save(base_path.with_suffix(".jpg"), format="JPEG", quality=92)
+
+
+def _reduce_jpeg_noise(image: Image.Image, method: str) -> Image.Image:
+    if method == "none":
+        return image
+    if method == "median":
+        return image.filter(ImageFilter.MedianFilter(size=3))
+    if method == "gaussian":
+        return image.filter(ImageFilter.GaussianBlur(radius=1))
+    raise ValueError(f"Unknown JPEG noise reduction method: {method}")
 
 
 def decode_blob(encoded_blob: str, blob_format: str) -> bytes:
@@ -409,6 +421,7 @@ def capture_frame(
             stretch=True,
             save_fits=settings.save_fits,
             save_jpg=settings.save_jpg,
+            jpeg_noise_reduction=settings.jpeg_noise_reduction,
         )
         if settings.save_jpg:
             stamp_image(
@@ -421,6 +434,7 @@ def capture_frame(
                 raise ValueError("An upload preview path is required for S3 JPEG uploads")
             upload_preview_path.parent.mkdir(parents=True, exist_ok=True)
             preview = Image.fromarray(fits_to_uint8(fits_data, stretch=True))
+            preview = _reduce_jpeg_noise(preview, settings.jpeg_noise_reduction)
             temp_name: str | None = None
             try:
                 with tempfile.NamedTemporaryFile(

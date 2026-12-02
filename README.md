@@ -106,6 +106,8 @@ settings file and `--state-dir` selects the application data directory.
 - Camera INDI port: `7625`.
 - Exposure: 15 seconds; delay between captures: 1 second.
 - FITS and JPEG saving enabled; image-directory limit: 5 GB.
+- JPEG noise reduction is off by default; median and Gaussian filters are
+  available in Camera settings.
 - Automatic/default gain is left unchanged. If disabled, a manual gain value
   is required.
 
@@ -140,6 +142,11 @@ Captured files use the `allsky-YYYY-MM-DD-HH-MM-SS` filename format. FITS and
 JPEG saving can be enabled independently in Camera settings. Source counts
 are calculated from the downloaded FITS frame even when saving FITS is
 disabled.
+
+Optional JPEG noise reduction can be disabled or set to a 3x3 median filter,
+which is useful for isolated hot pixels, or a light Gaussian blur for general
+noise. It affects saved JPEGs and temporary JPEGs created for S3 upload, but
+does not alter saved FITS files, source detection, or annotated previews.
 
 Every five minutes, the service checks managed `allsky-*.fits` and
 `allsky-*.jpg` files against the configured image-directory limit. If over

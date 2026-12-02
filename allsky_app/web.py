@@ -210,6 +210,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "indi_port": self._form_value(form, "indi_port"),
                 "save_fits": "save_fits" in form,
                 "save_jpg": "save_jpg" in form,
+                "jpeg_noise_reduction": (
+                    form["jpeg_noise_reduction"][-1].strip()
+                    if "jpeg_noise_reduction" in form
+                    else previous.jpeg_noise_reduction
+                ),
                 "max_image_dir_gb": self._form_value(form, "max_image_dir_gb"),
                 "s3_upload": s3_enabled,
                 "s3_upload_interval_minutes": self._form_value(
@@ -368,6 +373,13 @@ aria-label="Star count time series for the last six hours"></svg>
 <fieldset><legend>Save image formats</legend>
 <label><input type="checkbox" name="save_fits" value="yes" {"checked" if settings.save_fits else ""}> Save original FITS</label>
 <label><input type="checkbox" name="save_jpg" value="yes" {"checked" if settings.save_jpg else ""}> Save stretched JPEG preview</label>
+<label for="jpeg_noise_reduction">JPEG noise reduction</label>
+<select id="jpeg_noise_reduction" name="jpeg_noise_reduction">
+<option value="none" {"selected" if settings.jpeg_noise_reduction == "none" else ""}>Off</option>
+<option value="median" {"selected" if settings.jpeg_noise_reduction == "median" else ""}>Median filter (3x3; removes isolated hot pixels)</option>
+<option value="gaussian" {"selected" if settings.jpeg_noise_reduction == "gaussian" else ""}>Gaussian blur (radius 1; smooths general noise)</option>
+</select>
+<p class="muted">Applied to saved JPEGs and temporary upload JPEGs only. FITS files and star counts are unchanged.</p>
 <p class="muted">Star counts are calculated from the downloaded FITS frame even if FITS is not saved.</p>
 </fieldset>
 <label for="max_image_dir_gb">Maximum camera image storage (GB)</label>

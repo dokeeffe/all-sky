@@ -24,6 +24,7 @@ class Settings:
     indi_port: int = 7625
     save_fits: bool = True
     save_jpg: bool = True
+    jpeg_noise_reduction: str = "none"
     max_image_dir_gb: float = 5.0
     s3_upload: bool = False
     s3_upload_interval_minutes: float | None = None
@@ -60,6 +61,10 @@ class Settings:
             raise ValueError("Manual gain cannot be negative")
         if not self.auto_gain and self.manual_gain is None:
             raise ValueError("Set a manual gain value when auto gain is disabled")
+        if self.jpeg_noise_reduction not in ("none", "median", "gaussian"):
+            raise ValueError(
+                "JPEG noise reduction must be none, median, or gaussian"
+            )
         if self.s3_upload:
             required = {
                 "S3 upload interval": self.s3_upload_interval_minutes,
@@ -100,7 +105,13 @@ class Settings:
 
         merged = asdict(cls())
         merged.update(values)
-        for key in ("image_dir", "indi_driver", "device_name", "safety_script"):
+        for key in (
+            "image_dir",
+            "indi_driver",
+            "device_name",
+            "safety_script",
+            "jpeg_noise_reduction",
+        ):
             if not isinstance(merged[key], str):
                 raise ValueError(f"{key} must be text")
         for key in ("auto_gain", "save_fits", "save_jpg", "s3_upload"):

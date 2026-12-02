@@ -41,6 +41,7 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings.auto_gain)
         self.assertTrue(settings.save_fits)
         self.assertTrue(settings.save_jpg)
+        self.assertEqual(settings.jpeg_noise_reduction, "none")
         self.assertEqual(settings.max_image_dir_gb, 5.0)
 
     def test_rejects_observatory_indi_port(self) -> None:
@@ -50,6 +51,16 @@ class SettingsTests(unittest.TestCase):
     def test_manual_gain_is_required_when_auto_gain_is_off(self) -> None:
         with self.assertRaisesRegex(ValueError, "manual gain"):
             Settings.from_mapping({"auto_gain": False})
+
+    def test_jpeg_noise_reduction_accepts_only_supported_algorithms(self) -> None:
+        for method in ("none", "median", "gaussian"):
+            self.assertEqual(
+                Settings.from_mapping({"jpeg_noise_reduction": method})
+                .jpeg_noise_reduction,
+                method,
+            )
+        with self.assertRaisesRegex(ValueError, "JPEG noise reduction"):
+            Settings.from_mapping({"jpeg_noise_reduction": "unknown"})
 
     def test_s3_upload_requires_all_configuration(self) -> None:
         with self.assertRaisesRegex(ValueError, "Required when S3 upload is enabled"):
@@ -288,6 +299,28 @@ class CameraCaptureTests(unittest.TestCase):
             self.assertFalse(base.with_suffix(".fits").exists())
             self.assertFalse(base.with_suffix(".jpg").exists())
 
+    def test_jpeg_noise_reduction_filters_hot_pixels(self) -> None:
+        pixels = np.full((9, 9), 20, dtype=np.uint8)
+        pixels[4, 4] = 255
+        saved_center: dict[str, int] = {}
+        with tempfile.TemporaryDirectory() as directory:
+            for method in ("none", "median", "gaussian"):
+                base = Path(directory) / method
+                with patch.object(camera, "fits_to_uint8", return_value=pixels):
+                    camera.save_outputs(
+                        b"unused",
+                        base,
+                        save_fits=False,
+                        jpeg_noise_reduction=method,
+                    )
+                with Image.open(base.with_suffix(".jpg")) as saved:
+                    saved_center[method] = int(saved.convert("L").getpixel((4, 4)))
+
+        self.assertGreater(saved_center["none"], 200)
+        self.assertLess(saved_center["median"], 40)
+        self.assertGreater(saved_center["gaussian"], saved_center["median"])
+        self.assertLess(saved_center["gaussian"], saved_center["none"])
+
     def test_capture_saves_files_without_loading_sample_script(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fits_data = make_fits_image()
@@ -390,6 +423,7 @@ class CameraCaptureTests(unittest.TestCase):
                 image_dir=str(root / "images"),
                 save_fits=False,
                 save_jpg=False,
+                jpeg_noise_reduction="median",
                 s3_upload=True,
                 s3_upload_interval_minutes=5,
                 s3_bucket_name="bucket",
@@ -402,9 +436,16 @@ class CameraCaptureTests(unittest.TestCase):
                 patch.object(camera, "start_indi_server"),
                 patch.object(camera, "IndiClient", FakeIndiClient),
                 patch.object(camera, "read_sqm_brightness", return_value=20.52),
+                patch.object(
+                    camera,
+                    "_reduce_jpeg_noise",
+                    wraps=camera._reduce_jpeg_noise,
+                ) as reduce_noise,
             ):
                 camera.capture_frame(settings, upload_preview_path=preview_path)
 
+            reduce_noise.assert_called_once()
+            self.assertEqual(reduce_noise.call_args.args[1], "median")
             self.assertTrue(preview_path.is_file())
             self.assertFalse((root / "images").exists())
 
@@ -787,6 +828,9 @@ class WebTests(unittest.TestCase):
         self.assertNotIn("<table>", page)
         self.assertIn('name="save_fits"', page)
         self.assertIn('name="save_jpg"', page)
+        self.assertIn('name="jpeg_noise_reduction"', page)
+        self.assertIn("Median filter (3x3; removes isolated hot pixels)", page)
+        self.assertIn("Gaussian blur (radius 1; smooths general noise)", page)
         self.assertIn('value="5"', page)
         self.assertIn("batches of about 200 MiB", page)
         self.assertIn("Enable periodic latest-JPEG upload", page)
@@ -896,6 +940,7 @@ class WebTests(unittest.TestCase):
             "&device_name=Camera&indi_port=7625&exposure_seconds=20"
             "&delay_seconds=2&safety_script=&safety_check_minutes=5"
             "&manual_gain=&auto_gain=yes&save_fits=yes&save_jpg=yes"
+            "&jpeg_noise_reduction=median"
             "&max_image_dir_gb=5&s3_upload_interval_minutes="
             "&s3_bucket_name=&s3_object_key=&s3_access_key_id=&s3_secret=&s3_endpoint="
         )
@@ -913,6 +958,7 @@ class WebTests(unittest.TestCase):
         self.assertTrue(self.settings.load().auto_gain)
         self.assertTrue(self.settings.load().save_fits)
         self.assertTrue(self.settings.load().save_jpg)
+        self.assertEqual(self.settings.load().jpeg_noise_reduction, "median")
         self.assertEqual(self.settings.load().max_image_dir_gb, 5)
 
     def test_settings_form_can_disable_jpeg(self) -> None:
