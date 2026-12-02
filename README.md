@@ -126,12 +126,8 @@ The red markers in the example above show the detections for the included test
 image.
 
 These are approximate point-source counts, not calibrated astronomical
-measurements. The dashboard displays the latest count and charts counts from
-the previous six hours. To keep exceptional frames (for example, a closed
-roof image) from distorting the chart, a count more than three standard
-deviations from the preceding up to ten accepted values is omitted from the
-chart after at least five history values are available. Raw counts remain
-stored, and the latest-count display is not filtered.
+measurements. The dashboard displays the latest count and charts every saved
+count from the previous six hours, including unusually high or low values.
 
 When an `SQM` device is available on the observatory INDI server at port 7624,
 the image timestamp can include the sky-brightness value in `mpsas`, rounded
